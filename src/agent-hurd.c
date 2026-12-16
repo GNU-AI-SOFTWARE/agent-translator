@@ -1,19 +1,19 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org> */
 
-/* agent-hurd.c — the /agent netfs translator on GNU/Hurd.
+/* agent-hurd.c — the /agent translator on GNU/Hurd, using TRIVFS
+ * (same pattern as data-base-translator / neuron-translator — proven
+ * to work in this VM).  /agent is a single file node:
  *
- * Static tree (holistic agent node):
- *   /agent/            root directory
- *   /agent/prompt     (rw) write a JSON task → submit to /orchestrate
- *   /agent/status     (r)  session state JSON
- *   /agent/response   (r)  final answer of the last session
- *   /agent/trace      (r)  NDJSON trace, one line per turn
- *   /agent/tools      (r)  tool allowlist JSON
- *   /agent/budget     (rw) compute budget in bytes
- *   /agent/help       (r)  usage text
+ *   write a JSON task line → submits to /orchestrate agent loop
+ *   read → returns status JSON (state, turn, response excerpt)
  *
- * Modeled on inference-translator/src/netfs-hooks.c (libnetfs API).
+ * Sub-commands embedded in the written line:
+ *   {"task":"..."}       submit an agent task
+ *   {"budget":N}         set compute budget
+ *   {"tools":true}       show tool allowlist
+ *   {"trace":true}       show trace
+ *   anything else        treated as a plain-text task
  */
 
 #ifdef HAVE_CONFIG_H
@@ -25,33 +25,21 @@
 #include <mach/port.h>
 typedef mach_port_t *processor_name_array_t;
 
-#include <dirent.h>
+#include <hurd.h>
+#include <hurd/ports.h>
+#include <hurd/trivfs.h>
+#include <hurd/fsys.h>
+
 #include <errno.h>
+#include <error.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <stddef.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
-#include <hurd.h>
-#include <hurd/netfs.h>
-#include <hurd/iohelp.h>
-#include <error.h>
-
 #include "agent-core.h"
-
-/* libnetfs's struct node carries an opaque `struct netnode *nn`;
- * ours only needs the node name and whether the node accepts writes. */
-struct netnode
-{
-    const char *name;
-    int writable;
-    struct node *node;          /* back-pointer to the libnetfs node */
-};
 
 #ifndef VERSION
 # ifdef PACKAGE_VERSION
@@ -61,343 +49,337 @@ struct netnode
 # endif
 #endif
 
-/* --- libnetfs required variables ------------------------------------ */
-char *netfs_server_name = "agent-translator";
-char *netfs_server_version = VERSION;
-int netfs_maxsymlinks = 0;
+/* trivfs control structure from trivfs_startup */
+struct trivfs_control *fsys;
 
-/* --- static tree ---------------------------------------------------- */
-
-#define NNODES 7
-static const char *node_names[NNODES] = {
-    "prompt", "status", "response", "trace", "tools", "budget", "help"
+/* per-open state: line assembly buffer + read cursor */
+struct peropen {
+    char line[AGENT_MAX_LINE];
+    size_t line_len;
+    char snapshot[AGENT_MAX_LINE];
+    size_t snapshot_len;
+    loff_t file_pointer;
 };
-static struct netnode g_root_nn = { "/", 0 };
-static struct node *g_root;
-static struct netnode g_child_nn[NNODES];
-static struct node *g_children[NNODES];
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_worker_running;
-static pthread_t g_worker;
 
-static uint64_t
-fnv1a (const char *s)
-{
-    uint64_t h = 14695981039346656037ULL;
-    for (const unsigned char *p = (const unsigned char *) s; *p; p++)
-      { h ^= *p; h *= 1099511628211ULL; }
-    return h;
-}
-
-/* Render one node's content into BUF. */
+/* Render the current node content into BUF. */
 static size_t
-node_content (const char *name, char *buf, size_t cap)
+render (char *buf, size_t cap)
 {
-    if (strcmp (name, "status") == 0)
-      { agent_status_json (buf, cap); return strlen (buf); }
-    if (strcmp (name, "response") == 0)
-      { snprintf (buf, cap, "%s", g_agent.response); return strlen (buf); }
-    if (strcmp (name, "trace") == 0)
-      return agent_trace_ndjson (buf, cap);
-    if (strcmp (name, "tools") == 0)
-      { agent_tools_json (buf, cap); return strlen (buf); }
-    if (strcmp (name, "budget") == 0)
-      { snprintf (buf, cap, "%lld\n", g_agent.budget); return strlen (buf); }
-    if (strcmp (name, "help") == 0)
-      {
-        snprintf (buf, cap,
-            "agent-translator %s — /agent holistic node\n"
-            "  echo '{\"task\":\"...\"}' > /agent/prompt\n"
-            "  cat /agent/status /agent/response /agent/trace\n"
-            "  cat /agent/tools   # allowlist\n"
-            "  echo 2097152 > /agent/budget\n", VERSION);
-        return strlen (buf);
-      }
-    snprintf (buf, cap, "%s", g_agent.prompt);
-    return strlen (buf);
+    char st[1024];
+    agent_status_json (st, sizeof st);
+    size_t n = (size_t) snprintf (buf, cap,
+        "=== /agent status ===\n%s\n"
+        "=== response ===\n%s\n"
+        "=== tools ===\n", st, g_agent.response);
+    char tools[2048];
+    agent_tools_json (tools, sizeof tools);
+    n += (size_t) snprintf (buf + n, cap - n, "%s\n", tools);
+    n += (size_t) snprintf (buf + n, cap - n,
+        "=== trace (%d lines) ===\n", g_agent.ntrace);
+    char tr[AGENT_MAX_LINE];
+    size_t tl = agent_trace_ndjson (tr, sizeof tr);
+    if (tl > 0 && n + tl < cap)
+      { memcpy (buf + n, tr, tl); n += tl; }
+    return n;
 }
 
-/* --- libnetfs callbacks -------------------------------------------- */
-
-error_t
-netfs_attempt_lookup (struct iouser *user, struct node *dir,
-                      const char *name, struct node **np)
+static void
+process_line (struct peropen *pod, const char *line, size_t len)
 {
-    (void) user;
-    *np = NULL;
-    if (strcmp (name, ".") == 0)
-      { netfs_nref (dir); *np = dir; return 0; }
-    if (strcmp (name, "..") == 0)
+    char cmd[AGENT_MAX_LINE];
+    size_t l = len < sizeof cmd - 1 ? len : sizeof cmd - 1;
+    memcpy (cmd, line, l);
+    cmd[l] = '\0';
+
+    if (strncmp (cmd, "{\"budget\":", 10) == 0)
       {
-        struct node *root = g_root;
-        netfs_nref (root);
-        pthread_mutex_unlock (&dir->lock);
-        pthread_mutex_lock (&root->lock);
-        *np = root;
-        return 0;
+        g_agent.budget = atoll (cmd + 10);
       }
-    for (int i = 0; i < NNODES; i++)
-        if (strcmp (name, node_names[i]) == 0)
+    else if (strcmp (cmd, "{\"tools\":true}") == 0
+             || strcmp (cmd, "tools") == 0)
+      {
+        /* just re-render, tools are in the snapshot */
+      }
+    else
+      {
+        /* Submit as agent task (strip JSON wrapper if present) */
+        const char *task = cmd;
+        if (strncmp (cmd, "{\"task\":\"", 9) == 0)
           {
-            netfs_nref (g_children[i]);
-            pthread_mutex_unlock (&dir->lock);
-            pthread_mutex_lock (&g_children[i]->lock);
-            *np = g_children[i];
+            task = cmd + 9;
+            const char *end = strrchr (task, '"');
+            if (end != NULL && end > task)
+                ((char *) end)[0] = '\0';
+            /* unescape \" */
+            char unesc[AGENT_MAX_LINE];
+            size_t u = 0;
+            for (const char *p = task; *p && u < sizeof unesc - 1; p++)
+              {
+                if (p[0] == '\\' && p[1] == '"')
+                    { unesc[u++] = '"'; p++; }
+                else
+                    unesc[u++] = *p;
+              }
+            unesc[u] = '\0';
+            snprintf (g_agent.prompt, sizeof g_agent.prompt, "%s", unesc);
+          }
+        else
+          {
+            snprintf (g_agent.prompt, sizeof g_agent.prompt, "%s", task);
+          }
+        /* Run the session synchronously (single-threaded server) */
+        agent_submit (g_agent.prompt);
+      }
+
+    pod->snapshot_len = render (pod->snapshot, sizeof pod->snapshot);
+    pod->file_pointer = 0;
+}
+
+/* --- trivfs hooks --------------------------------------------------- */
+
+kern_return_t
+trivfs_S_io_read (struct trivfs_protid *cred, mach_port_t reply,
+                  mach_msg_type_name_t replytype, data_t *data,
+                  mach_msg_type_number_t *datalen, loff_t offs,
+                  vm_size_t amount)
+{
+    (void) reply; (void) replytype;
+    if (cred == NULL)
+        return EOPNOTSUPP;
+    struct peropen *pod = cred->po->hook;
+    if (offs == -1)
+        offs = pod->file_pointer;
+    if ((uintmax_t) offs >= pod->snapshot_len)
+      { *datalen = 0; return 0; }
+    if (amount > pod->snapshot_len - (size_t) offs)
+        amount = pod->snapshot_len - (size_t) offs;
+    if (*datalen < amount)
+      {
+        *data = mmap (0, amount, PROT_READ | PROT_WRITE,
+                     MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (*data == MAP_FAILED)
+            return ENOMEM;
+      }
+    memcpy (*data, pod->snapshot + offs, amount);
+    *datalen = (mach_msg_type_number_t) amount;
+    if (offs == pod->file_pointer)
+        pod->file_pointer += (loff_t) amount;
+    return 0;
+}
+
+kern_return_t
+trivfs_S_io_write (struct trivfs_protid *cred, mach_port_t reply,
+                   mach_msg_type_name_t replytype, const_data_t data,
+                   mach_msg_type_number_t datalen, loff_t offs,
+                   vm_size_t *amount)
+{
+    (void) reply; (void) replytype; (void) offs;
+    if (cred == NULL)
+        return EOPNOTSUPP;
+    struct peropen *pod = cred->po->hook;
+    pthread_mutex_lock (&g_lock);
+    for (mach_msg_type_number_t i = 0; i < datalen; i++)
+      {
+        if (data[i] == '\n')
+          {
+            process_line (pod, pod->line, pod->line_len);
+            pod->line_len = 0;
+            *amount = (vm_size_t) (i + 1);
+            pthread_mutex_unlock (&g_lock);
             return 0;
           }
-    return ENOENT;
+        if (pod->line_len < sizeof pod->line - 1)
+            pod->line[pod->line_len++] = data[i];
+      }
+    *amount = (vm_size_t) datalen;
+    pthread_mutex_unlock (&g_lock);
+    return 0;
 }
 
-error_t
-netfs_attempt_getattr (struct iouser *cred, struct node *np,
-                       struct stat *st)
+kern_return_t
+trivfs_S_io_seek (struct trivfs_protid *cred, mach_port_t reply,
+                 mach_msg_type_name_t replytype, loff_t offs,
+                 loff_t *newoffs)
 {
-    (void) cred;
+    (void) reply; (void) replytype;
+    if (cred == NULL)
+        return EOPNOTSUPP;
+    struct peropen *pod = cred->po->hook;
+    if (offs < 0)
+        return EINVAL;
+    pod->file_pointer = offs;
+    *newoffs = offs;
+    return 0;
+}
+
+kern_return_t
+trivfs_S_io_readable (struct trivfs_protid *cred, mach_port_t reply,
+                     mach_msg_type_name_t replytype, vm_size_t *amount)
+{
+    (void) reply; (void) replytype;
+    if (cred == NULL)
+        return EOPNOTSUPP;
+    struct peropen *pod = cred->po->hook;
+    *amount = pod->file_pointer < (loff_t) pod->snapshot_len
+              ? pod->snapshot_len - (size_t) pod->file_pointer : 0;
+    return 0;
+}
+
+kern_return_t
+trivfs_S_io_set_all_openmodes (struct trivfs_protid *cred,
+                               mach_port_t reply,
+                               mach_msg_type_name_t replytype,
+                               int all)
+{
+    (void) cred; (void) reply; (void) replytype; (void) all;
+    return 0;
+}
+
+kern_return_t
+trivfs_S_io_mod_owner (struct trivfs_protid *cred, mach_port_t reply,
+                      mach_msg_type_name_t replytype, pid_t owner)
+{
+    (void) cred; (void) reply; (void) replytype; (void) owner;
+    return 0;
+}
+
+kern_return_t
+trivfs_S_io_get_openmodes (struct trivfs_protid *cred, mach_port_t reply,
+                          mach_msg_type_name_t replytype, int *bits)
+{
+    (void) reply; (void) replytype;
+    if (cred == NULL)
+        return EOPNOTSUPP;
+    *bits = cred->po->openmodes;
+    return 0;
+}
+
+kern_return_t
+trivfs_S_io_get_owner (struct trivfs_protid *cred, mach_port_t reply,
+                      mach_msg_type_name_t replytype, pid_t *owner)
+{
+    (void) reply; (void) replytype;
+    if (cred == NULL)
+        return EOPNOTSUPP;
+    *owner = cred->po->openmodes & O_WRITE ? getpid () : 0;
+    return 0;
+}
+
+kern_return_t
+trivfs_S_io_getopenfrd (struct trivfs_protid *cred, mach_port_t reply,
+                       mach_msg_type_name_t replytype, int *flags)
+{
+    (void) reply; (void) replytype;
+    if (cred == NULL)
+        return EOPNOTSUPP;
+    *flags = 0;
+    return 0;
+}
+
+kern_return_t
+trivfs_S_io_stat (struct trivfs_protid *cred, mach_port_t reply,
+                 mach_msg_type_name_t replytype, fsys_statfsbuf_t *st)
+{
+    (void) cred; (void) reply; (void) replytype;
     memset (st, 0, sizeof *st);
-    struct netnode *nn = np->nn;
-    if (nn == &g_root_nn)
-      {
-        st->st_mode = S_IFDIR | 0555;
-        st->st_nlink = 2 + NNODES;
-      }
-    else
-      {
-        st->st_mode = S_IFREG | (nn->writable ? 0666 : 0444);
-        st->st_nlink = 1;
-      }
-    st->st_ino = fnv1a (nn->name);
     return 0;
 }
 
-error_t
-netfs_attempt_read (struct iouser *cred, struct node *np, loff_t offset,
-                    size_t *len, void *data)
+kern_return_t
+trivfs_S_fsys_init (struct trivfs_protid *cred, mach_port_t reply,
+                   mach_msg_type_name_t replytype, mach_port_t control,
+                   mach_port_t *realnode)
 {
-    (void) cred;
-    struct netnode *nn = np->nn;
-    if (nn == &g_root_nn)
-        return EISDIR;
-
-    char *tmp = malloc (AGENT_MAX_LINE);
-    if (tmp == NULL)
-        return ENOMEM;
-    size_t total = node_content (nn->name, tmp, AGENT_MAX_LINE);
-    if (offset < 0)
-        offset = 0;
-    if ((uint64_t) offset >= (uint64_t) total)
-      { free (tmp); *len = 0; return 0; }
-    size_t want = *len;
-    if ((uint64_t) offset + want > (uint64_t) total)
-        want = (size_t) (total - offset);
-    memcpy (data, tmp + offset, want);
-    free (tmp);
-    *len = want;
+    (void) cred; (void) reply; (void) replytype;
+    *realnode = control;
     return 0;
 }
 
-error_t
-netfs_attempt_write (struct iouser *cred, struct node *np, loff_t offset,
-                     size_t *len, const void *data)
+void *
+trivfs_S_io_map (struct trivfs_protid *cred, mach_port_t reply,
+                 mach_msg_type_name_t replytype, vm_address_t offset,
+                 vm_size_t size, vm_prot_t prot, vm_prot_t maxprot,
+                 vm_inherit_t inheritance, int shared,
+                 memory_object_t pager, vm_offset_t pagesize)
 {
-    (void) cred;
-    (void) offset;
-    struct netnode *nn = np->nn;
-    if (nn == &g_root_nn)
-        return EISDIR;
-    if (!nn->writable)
-        return EROFS;
-
-    char line[AGENT_MAX_LINE];
-    size_t l = *len < sizeof line - 1 ? *len : sizeof line - 1;
-    memcpy (line, data, l);
-    line[l] = '\0';
-    while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
-        line[--l] = '\0';
-
-    if (strcmp (nn->name, "prompt") == 0)
-      {
-        pthread_mutex_lock (&g_lock);
-        if (!g_worker_running)
-          {
-            g_worker_running = 1;
-            pthread_create (&g_worker, NULL,
-                (void *(*)(void *)) agent_submit, strdup (line));
-            pthread_detach (g_worker);
-          }
-        pthread_mutex_unlock (&g_lock);
-        return 0;
-      }
-    if (strcmp (nn->name, "budget") == 0)
-      {
-        g_agent.budget = atoll (line);
-        return 0;
-      }
-    return EROFS;
+    (void) cred; (void) reply; (void) replytype; (void) offset;
+    (void) size; (void) prot; (void) maxprot; (void) inheritance;
+    (void) shared; (void) pager; (void) pagesize;
+    return NULL;
 }
 
-error_t
-netfs_attempt_set_size (struct iouser *cred, struct node *np, loff_t size)
+kern_return_t
+trivfs_S_io_map_cntl (struct trivfs_protid *cred, mach_port_t reply,
+                     mach_msg_type_name_t replytype, vm_offset_t *off,
+                     vm_size_t *len)
 {
-    (void) cred; (void) np; (void) size;
+    (void) cred; (void) reply; (void) replytype; (void) off; (void) len;
+    return EOPNOTSUPP;
+}
+
+kern_return_t
+trivfs_S_io_revoke (struct trivfs_protid *cred, mach_port_t reply,
+                   mach_msg_type_name_t replytype)
+{
+    (void) cred; (void) reply; (void) replytype;
     return 0;
 }
 
-/* --- startup --------------------------------------------------------- */
-
-/* Stub callbacks required by libnetfs (frozen tree, refuse mutations) */
-void netfs_node_norefs (struct node *np) { (void) np; }
-void netfs_try_dropping_softrefs (struct node *np) { (void) np; }
-struct iouser *netfs_make_user (uid_t *uids, int nuids, uid_t *gids, int ngids)
+kern_return_t
+trivfs_S_trivfs_fsys_reply (mach_port_t reply, mach_msg_type_name_t replytype,
+                            kern_return_t err)
 {
-    struct iouser *user = NULL;
-    iohelp_create_complex_iouser (&user, uids, nuids, gids, ngids);
-    return user;
-}
-error_t netfs_attempt_chown (struct iouser *c, struct node *n, uid_t u, uid_t g)
-{ (void)c;(void)n;(void)u;(void)g; return EOPNOTSUPP; }
-error_t netfs_attempt_chauthor (struct iouser *c, struct node *n, uid_t a)
-{ (void)c;(void)n;(void)a; return EOPNOTSUPP; }
-error_t netfs_attempt_chmod (struct iouser *c, struct node *n, mode_t m)
-{ (void)c;(void)n;(void)m; return EOPNOTSUPP; }
-error_t netfs_attempt_chflags (struct iouser *c, struct node *n, int f)
-{ (void)c;(void)n;(void)f; return EOPNOTSUPP; }
-error_t netfs_attempt_utimes (struct iouser *c, struct node *n,
-                             struct timespec *a, struct timespec *m)
-{ (void)c;(void)n;(void)a;(void)m; return EOPNOTSUPP; }
-error_t netfs_attempt_mksymlink (struct iouser *c, struct node *n, const char *name)
-{ (void)c;(void)n;(void)name; return EOPNOTSUPP; }
-error_t netfs_attempt_mkdev (struct iouser *c, struct node *n, mode_t t, dev_t i)
-{ (void)c;(void)n;(void)t;(void)i; return EOPNOTSUPP; }
-error_t netfs_attempt_unlink (struct iouser *u, struct node *d, const char *name)
-{ (void)u;(void)d;(void)name; return EOPNOTSUPP; }
-error_t netfs_attempt_rename (struct iouser *u, struct node *fd, const char *fn,
-                              struct node *td, const char *tn, int ex)
-{ (void)u;(void)fd;(void)fn;(void)td;(void)tn;(void)ex; return EOPNOTSUPP; }
-error_t netfs_attempt_mkdir (struct iouser *u, struct node *d, const char *n, mode_t m)
-{ (void)u;(void)d;(void)n;(void)m; return EROFS; }
-error_t netfs_attempt_rmdir (struct iouser *u, struct node *d, const char *n)
-{ (void)u;(void)d;(void)n; return EROFS; }
-error_t netfs_attempt_link (struct iouser *u, struct node *d, struct node *f,
-                          const char *n, int ex)
-{ (void)u;(void)d;(void)f;(void)n;(void)ex; return EOPNOTSUPP; }
-error_t netfs_attempt_mkfile (struct iouser *u, struct node *d, mode_t m, struct node **np)
-{ (void)u;(void)d;(void)m;(void)np; return EROFS; }
-error_t netfs_attempt_create_file (struct iouser *u, struct node *d,
-                                 const char *n, mode_t m, struct node **np)
-{ (void)u;(void)d;(void)n;(void)m;(void)np; return EROFS; }
-error_t netfs_attempt_readlink (struct iouser *u, struct node *np, char *buf)
-{ (void)u;(void)np;(void)buf; return EINVAL; }
-error_t netfs_attempt_sync (struct iouser *c, struct node *np, int wait)
-{ (void)c;(void)np;(void)wait; return 0; }
-error_t netfs_attempt_syncfs (struct iouser *c, int wait)
-{ (void)c;(void)wait; return 0; }
-error_t netfs_attempt_statfs (struct iouser *cred, struct node *np,
-                              fsys_statfsbuf_t *st)
-{ (void)cred;(void)np; memset(st, 0, sizeof *st); return 0; }
-
-/* Additional libnetfs hooks */
-error_t
-netfs_validate_stat (struct node *np, struct iouser *cred)
-{
-    (void) cred;
-    struct netnode *nn = np->nn;
-    memset (&np->nn_stat, 0, sizeof np->nn_stat);
-    np->nn_stat.st_ino = (ino_t) fnv1a (nn->name);
-    np->nn_stat.st_blksize = 4096;
-    if (nn == &g_root_nn)
-      { np->nn_stat.st_mode = S_IFDIR | 0555; np->nn_stat.st_nlink = 2 + NNODES; }
-    else
-      { np->nn_stat.st_mode = S_IFREG | (nn->writable ? 0666 : 0444); np->nn_stat.st_nlink = 1; }
+    (void) reply; (void) replytype; (void) err;
     return 0;
 }
 
-error_t
-netfs_report_access (struct iouser *cred, struct node *np, int *types)
+kern_return_t
+trivfs_S_io_select (struct trivfs_protid *cred, mach_port_t reply,
+                   mach_msg_type_name_t replytype, int *type)
 {
-    (void) cred;
-    *types = O_RDONLY | (np->nn->writable ? O_WRONLY : 0);
+    (void) cred; (void) reply; (void) replytype;
+    *type = 0;
     return 0;
 }
 
-error_t
-netfs_check_open_permissions (struct iouser *user, struct node *np,
-                              int flags, int newnode)
+/* per-open allocation */
+void *
+trivfs_S_io_alloc (struct trivfs_peropen *po)
 {
-    (void) user; (void) np; (void) flags; (void) newnode;
-    return 0;
+    struct peropen *pod = calloc (1, sizeof *pod);
+    po->hook = pod;
+    /* initial render */
+    pod->snapshot_len = render (pod->snapshot, sizeof pod->snapshot);
+    return po;
 }
 
-error_t
-netfs_get_dirents (struct iouser *cred, struct node *dir, int entry,
-                   int nentries, char **data,
-                   mach_msg_type_number_t *datacnt, vm_size_t bufsize,
-                   int *amt)
+void
+trivfs_S_io_dealloc (struct trivfs_peropen *po)
 {
-    (void) cred; (void) bufsize;
-    *amt = 0; *datacnt = 0;
-    if (dir->nn != &g_root_nn)
-      { pthread_mutex_unlock (&dir->lock); return ENOTDIR; }
-    int total = 2 + NNODES;
-    if (entry >= total || nentries == 0)
-      { pthread_mutex_unlock (&dir->lock); return 0; }
-    char *buf = malloc (4096);
-    if (!buf) { pthread_mutex_unlock (&dir->lock); return ENOMEM; }
-    size_t o = 0;
-    const char *names[NNODES + 2] = { ".", "..", "prompt", "status", "response",
-                                      "trace", "tools", "budget", "help" };
-    int i;
-    for (i = entry; i < total && o + 64 < 4096; i++)
-      {
-        struct dirent *d = (struct dirent *) (buf + o);
-        d->d_fileno = fnv1a (names[i]);
-        d->d_reclen = sizeof (struct dirent) + strlen (names[i]) + 1;
-        d->d_type = (i < 2) ? DT_DIR : DT_REG;
-        strcpy (d->d_name, names[i]);
-        o += d->d_reclen;
-      }
-    *data = buf;
-    *datacnt = (mach_msg_type_number_t) o;
-    *amt = (i > entry) ? 1 : 0;
-    pthread_mutex_unlock (&dir->lock);
-    return 0;
+    free (po->hook);
 }
 
-int agent_parse_args (int argc, char **argv);
+/* --- main ------------------------------------------------------------ */
 
 int
 main (int argc, char **argv)
 {
+    (void) argc; (void) argv;
     g_agent.budget = AGENT_DEFAULT_BUDGET;
     g_agent.state = AGENT_IDLE;
 
-    /* netfs_init FIRST (inference-translator order), then bootstrap */
-    netfs_init ();
-
-    for (int i = 0; i < NNODES; i++)
-      {
-        g_child_nn[i].name = node_names[i];
-        g_child_nn[i].writable =
-            (strcmp (node_names[i], "prompt") == 0
-             || strcmp (node_names[i], "budget") == 0);
-        g_children[i] = netfs_make_node (&g_child_nn[i]);
-        g_child_nn[i].node = g_children[i];
-      }
-    g_root = netfs_make_node (&g_root_nn);
-    netfs_root_node = g_root;
-    g_root_nn.node = g_root;
-    memset (&g_root->nn_stat, 0, sizeof g_root->nn_stat);
-    g_root->nn_stat.st_mode = S_IFDIR | 0555;
-    g_root->nn_stat.st_nlink = 2 + NNODES;
-    g_root->nn_translated = S_IFDIR | 0555;
-
-    /* Parse args inline (agent_parse_args would exit on --help) */
+    /* Parse args */
     for (int i = 1; i < argc; i++)
       {
         if (strcmp (argv[i], "--orchestrate") == 0 && i + 1 < argc)
             g_orchestrate = argv[++i];
         else if (strcmp (argv[i], "--db") == 0 && i + 1 < argc)
             g_db = argv[++i];
+        else if (strcmp (argv[i], "-V") == 0
+                 || strcmp (argv[i], "--version") == 0)
+          { printf ("agent-translator %s\n", VERSION); return 0; }
       }
 
     mach_port_t bootstrap;
@@ -405,10 +387,13 @@ main (int argc, char **argv)
     if (bootstrap == MACH_PORT_NULL)
         error (1, 0, "Must be started as a translator (settrans -a /agent ...)");
 
-    error_t err = netfs_startup (bootstrap, 0);
+    error_t err = trivfs_startup (bootstrap, 0, 0, 0, 0, 0, &fsys);
+    mach_port_deallocate (mach_task_self (), bootstrap);
     if (err)
-        error (3, err, "netfs_startup failed");
-    netfs_server_loop ();
+        error (3, err, "Contacting parent failed");
+
+    ports_manage_port_operations_one_thread (fsys->pi.bucket,
+                                             trivfs_demuxer, 0);
     return 0;
 }
 
