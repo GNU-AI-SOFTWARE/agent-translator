@@ -35,10 +35,12 @@ typedef mach_port_t *processor_name_array_t;
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <unistd.h>
 
 #include <hurd.h>
 #include <hurd/netfs.h>
+#include <hurd/iohelp.h>
 #include <error.h>
 
 #include "agent-core.h"
@@ -268,6 +270,57 @@ netfs_attempt_readdir (struct iouser *cred, struct node *dir,
 }
 
 /* --- startup --------------------------------------------------------- */
+
+/* Stub callbacks required by libnetfs (frozen tree, refuse mutations) */
+void netfs_node_norefs (struct node *np) { (void) np; }
+void netfs_try_dropping_softrefs (struct node *np) { (void) np; }
+struct iouser *netfs_make_user (uid_t *uids, int nuids, uid_t *gids, int ngids)
+{
+    struct iouser *user = NULL;
+    iohelp_create_complex_iouser (&user, uids, nuids, gids, ngids);
+    return user;
+}
+error_t netfs_attempt_chown (struct iouser *c, struct node *n, uid_t u, uid_t g)
+{ (void)c;(void)n;(void)u;(void)g; return EOPNOTSUPP; }
+error_t netfs_attempt_chauthor (struct iouser *c, struct node *n, uid_t a)
+{ (void)c;(void)n;(void)a; return EOPNOTSUPP; }
+error_t netfs_attempt_chmod (struct iouser *c, struct node *n, mode_t m)
+{ (void)c;(void)n;(void)m; return EOPNOTSUPP; }
+error_t netfs_attempt_chflags (struct iouser *c, struct node *n, int f)
+{ (void)c;(void)n;(void)f; return EOPNOTSUPP; }
+error_t netfs_attempt_utimes (struct iouser *c, struct node *n,
+                             struct timespec *a, struct timespec *m)
+{ (void)c;(void)n;(void)a;(void)m; return EOPNOTSUPP; }
+error_t netfs_attempt_mksymlink (struct iouser *c, struct node *n, const char *name)
+{ (void)c;(void)n;(void)name; return EOPNOTSUPP; }
+error_t netfs_attempt_mkdev (struct iouser *c, struct node *n, mode_t t, dev_t i)
+{ (void)c;(void)n;(void)t;(void)i; return EOPNOTSUPP; }
+error_t netfs_attempt_unlink (struct iouser *u, struct node *d, const char *name)
+{ (void)u;(void)d;(void)name; return EOPNOTSUPP; }
+error_t netfs_attempt_rename (struct iouser *u, struct node *fd, const char *fn,
+                              struct node *td, const char *tn, int ex)
+{ (void)u;(void)fd;(void)fn;(void)td;(void)tn;(void)ex; return EOPNOTSUPP; }
+error_t netfs_attempt_mkdir (struct iouser *u, struct node *d, const char *n, mode_t m)
+{ (void)u;(void)d;(void)n;(void)m; return EROFS; }
+error_t netfs_attempt_rmdir (struct iouser *u, struct node *d, const char *n)
+{ (void)u;(void)d;(void)n; return EROFS; }
+error_t netfs_attempt_link (struct iouser *u, struct node *d, struct node *f,
+                          const char *n, int ex)
+{ (void)u;(void)d;(void)f;(void)n;(void)ex; return EOPNOTSUPP; }
+error_t netfs_attempt_mkfile (struct iouser *u, struct node *d, mode_t m, struct node **np)
+{ (void)u;(void)d;(void)m;(void)np; return EROFS; }
+error_t netfs_attempt_create_file (struct iouser *u, struct node *d,
+                                 const char *n, mode_t m, struct node **np)
+{ (void)u;(void)d;(void)n;(void)m;(void)np; return EROFS; }
+error_t netfs_attempt_readlink (struct iouser *u, struct node *np, char *buf)
+{ (void)u;(void)np;(void)buf; return EINVAL; }
+error_t netfs_attempt_sync (struct iouser *c, struct node *np, int wait)
+{ (void)c;(void)np;(void)wait; return 0; }
+error_t netfs_attempt_syncfs (struct iouser *c, int wait)
+{ (void)c;(void)wait; return 0; }
+error_t netfs_attempt_statfs (struct iouser *cred, struct node *np,
+                              struct statfs *st)
+{ (void)cred;(void)np; memset(st, 0, sizeof *st); st->f_type = 0; return 0; }
 
 int agent_parse_args (int argc, char **argv);
 
