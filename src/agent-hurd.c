@@ -50,6 +50,7 @@ struct netnode
 {
     const char *name;
     int writable;
+    struct node *node;          /* back-pointer to the libnetfs node */
 };
 
 #ifndef VERSION
