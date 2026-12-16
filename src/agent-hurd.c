@@ -413,12 +413,13 @@ main (int argc, char **argv)
     g_root->nn_stat.st_nlink = 2 + NNODES;
     g_root->nn_translated = S_IFDIR | 0555;
 
+    netfs_init ();
+
     mach_port_t bootstrap;
     task_get_bootstrap_port (mach_task_self (), &bootstrap);
     if (bootstrap == MACH_PORT_NULL)
         error (1, 0, "Must be started as a translator (settrans -a /agent ...)");
 
-    netfs_init ();
     error_t err = netfs_startup (bootstrap, 0);
     if (err)
         error (3, err, "netfs_startup failed");
