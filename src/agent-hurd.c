@@ -398,7 +398,13 @@ main (int argc, char **argv)
     g_agent.budget = AGENT_DEFAULT_BUDGET;
     g_agent.state = AGENT_IDLE;
 
-    /* netfs_init FIRST (same order as httpfs.c) */
+    /* Get the bootstrap port FIRST (before netfs_init, in case it
+     * touches the task's bootstrap internally) */
+    mach_port_t bootstrap;
+    if (bootstrap == MACH_PORT_NULL)
+        error (1, 0, "Must be started as a translator (settrans -a /agent ...)");
+
+    /* netfs_init */
     netfs_init ();
 
     for (int i = 0; i < NNODES; i++)
@@ -419,8 +425,6 @@ main (int argc, char **argv)
     g_root->nn_stat.st_nlink = 2 + NNODES;
     g_root->nn_translated = S_IFDIR | 0555;
 
-    mach_port_t bootstrap;
-    task_get_bootstrap_port (mach_task_self (), &bootstrap);
     if (bootstrap == MACH_PORT_NULL)
         error (1, 0, "Must be started as a translator (settrans -a /agent ...)");
 
