@@ -394,17 +394,10 @@ int agent_parse_args (int argc, char **argv);
 int
 main (int argc, char **argv)
 {
-    agent_parse_args (argc, argv);
     g_agent.budget = AGENT_DEFAULT_BUDGET;
     g_agent.state = AGENT_IDLE;
 
-    /* Get the bootstrap port FIRST (before netfs_init, in case it
-     * touches the task's bootstrap internally) */
-    mach_port_t bootstrap;
-    if (bootstrap == MACH_PORT_NULL)
-        error (1, 0, "Must be started as a translator (settrans -a /agent ...)");
-
-    /* netfs_init */
+    /* netfs_init FIRST (inference-translator order), then bootstrap */
     netfs_init ();
 
     for (int i = 0; i < NNODES; i++)
@@ -419,12 +412,22 @@ main (int argc, char **argv)
     g_root = netfs_make_node (&g_root_nn);
     netfs_root_node = g_root;
     g_root_nn.node = g_root;
-    /* Minimal stat for the root — netfs_validate_stat recomputes it */
     memset (&g_root->nn_stat, 0, sizeof g_root->nn_stat);
     g_root->nn_stat.st_mode = S_IFDIR | 0555;
     g_root->nn_stat.st_nlink = 2 + NNODES;
     g_root->nn_translated = S_IFDIR | 0555;
 
+    /* Parse args inline (agent_parse_args would exit on --help) */
+    for (int i = 1; i < argc; i++)
+      {
+        if (strcmp (argv[i], "--orchestrate") == 0 && i + 1 < argc)
+            g_orchestrate = argv[++i];
+        else if (strcmp (argv[i], "--db") == 0 && i + 1 < argc)
+            g_db = argv[++i];
+      }
+
+    mach_port_t bootstrap;
+    task_get_bootstrap_port (mach_task_self (), &bootstrap);
     if (bootstrap == MACH_PORT_NULL)
         error (1, 0, "Must be started as a translator (settrans -a /agent ...)");
 
