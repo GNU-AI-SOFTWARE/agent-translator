@@ -243,32 +243,6 @@ netfs_attempt_set_size (struct iouser *cred, struct node *np, loff_t size)
     return 0;
 }
 
-/* dirents for the root directory listing */
-error_t
-netfs_attempt_readdir (struct iouser *cred, struct node *dir,
-                       loff_t offs, size_t size, void *data,
-                       size_t *datacnt)
-{
-    (void) cred;
-    if (dir->nn != &g_root_nn)
-        return ENOTDIR;
-    char *buf = data;
-    size_t o = 0;
-    /* skip "." and ".." entries handled by libnetfs defaults; just list children */
-    for (int i = 0; i < NNODES && o + 64 < size; i++)
-      {
-        struct dirent *d = (struct dirent *) (buf + o);
-        d->d_fileno = fnv1a (node_names[i]);
-        d->d_reclen = sizeof (struct dirent) + strlen (node_names[i]) + 1;
-        d->d_type = DT_REG;
-        strcpy (d->d_name, node_names[i]);
-        o += d->d_reclen;
-      }
-    *datacnt = o;
-    (void) offs;
-    return 0;
-}
-
 /* --- startup --------------------------------------------------------- */
 
 /* Stub callbacks required by libnetfs (frozen tree, refuse mutations) */
