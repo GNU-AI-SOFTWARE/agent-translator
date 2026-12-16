@@ -371,7 +371,8 @@ netfs_get_dirents (struct iouser *cred, struct node *dir, int entry,
     size_t o = 0;
     const char *names[NNODES + 2] = { ".", "..", "prompt", "status", "response",
                                       "trace", "tools", "budget", "help" };
-    for (int i = entry; i < total && o + 64 < 4096; i++)
+    int i;
+    for (i = entry; i < total && o + 64 < 4096; i++)
       {
         struct dirent *d = (struct dirent *) (buf + o);
         d->d_fileno = fnv1a (names[i]);
