@@ -398,6 +398,9 @@ main (int argc, char **argv)
     g_agent.budget = AGENT_DEFAULT_BUDGET;
     g_agent.state = AGENT_IDLE;
 
+    /* netfs_init FIRST (same order as httpfs.c) */
+    netfs_init ();
+
     for (int i = 0; i < NNODES; i++)
       {
         g_child_nn[i].name = node_names[i];
@@ -405,19 +408,16 @@ main (int argc, char **argv)
             (strcmp (node_names[i], "prompt") == 0
              || strcmp (node_names[i], "budget") == 0);
         g_children[i] = netfs_make_node (&g_child_nn[i]);
+        g_child_nn[i].node = g_children[i];
       }
     g_root = netfs_make_node (&g_root_nn);
     netfs_root_node = g_root;
-    g_root_nn.node = g_root;   /* back-pointer like httpfs.c */
-    for (int i = 0; i < NNODES; i++)
-        g_child_nn[i].node = g_children[i];
+    g_root_nn.node = g_root;
     /* Minimal stat for the root — netfs_validate_stat recomputes it */
     memset (&g_root->nn_stat, 0, sizeof g_root->nn_stat);
     g_root->nn_stat.st_mode = S_IFDIR | 0555;
     g_root->nn_stat.st_nlink = 2 + NNODES;
     g_root->nn_translated = S_IFDIR | 0555;
-
-    netfs_init ();
 
     mach_port_t bootstrap;
     task_get_bootstrap_port (mach_task_self (), &bootstrap);
