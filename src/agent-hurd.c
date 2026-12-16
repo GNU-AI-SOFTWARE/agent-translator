@@ -407,6 +407,9 @@ main (int argc, char **argv)
       }
     g_root = netfs_make_node (&g_root_nn);
     netfs_root_node = g_root;
+    g_root_nn.node = g_root;   /* back-pointer like httpfs.c */
+    for (int i = 0; i < NNODES; i++)
+        g_child_nn[i].node = g_children[i];
     /* Minimal stat for the root — netfs_validate_stat recomputes it */
     memset (&g_root->nn_stat, 0, sizeof g_root->nn_stat);
     g_root->nn_stat.st_mode = S_IFDIR | 0555;
