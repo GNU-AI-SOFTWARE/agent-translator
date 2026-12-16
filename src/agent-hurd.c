@@ -35,7 +35,6 @@ typedef mach_port_t *processor_name_array_t;
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/statfs.h>
 #include <unistd.h>
 
 #include <hurd.h>
@@ -319,8 +318,8 @@ error_t netfs_attempt_sync (struct iouser *c, struct node *np, int wait)
 error_t netfs_attempt_syncfs (struct iouser *c, int wait)
 { (void)c;(void)wait; return 0; }
 error_t netfs_attempt_statfs (struct iouser *cred, struct node *np,
-                              struct statfs *st)
-{ (void)cred;(void)np; memset(st, 0, sizeof *st); st->f_type = 0; return 0; }
+                              fsys_statfsbuf_t *st)
+{ (void)cred;(void)np; memset(st, 0, sizeof *st); return 0; }
 
 int agent_parse_args (int argc, char **argv);
 
