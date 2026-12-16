@@ -321,6 +321,72 @@ error_t netfs_attempt_statfs (struct iouser *cred, struct node *np,
                               fsys_statfsbuf_t *st)
 { (void)cred;(void)np; memset(st, 0, sizeof *st); return 0; }
 
+/* Additional libnetfs hooks */
+error_t
+netfs_validate_stat (struct node *np, struct iouser *cred)
+{
+    (void) cred;
+    struct netnode *nn = np->nn;
+    memset (&np->nn_stat, 0, sizeof np->nn_stat);
+    np->nn_stat.st_ino = (ino_t) fnv1a (nn->name);
+    np->nn_stat.st_blksize = 4096;
+    if (nn == &g_root_nn)
+      { np->nn_stat.st_mode = S_IFDIR | 0555; np->nn_stat.st_nlink = 2 + NNODES; }
+    else
+      { np->nn_stat.st_mode = S_IFREG | (nn->writable ? 0666 : 0444); np->nn_stat.st_nlink = 1; }
+    return 0;
+}
+
+error_t
+netfs_report_access (struct iouser *cred, struct node *np, int *types)
+{
+    (void) cred;
+    *types = O_RDONLY | (np->nn->writable ? O_WRONLY : 0);
+    return 0;
+}
+
+error_t
+netfs_check_open_permissions (struct iouser *user, struct node *np,
+                              int flags, int newnode)
+{
+    (void) user; (void) np; (void) flags; (void) newnode;
+    return 0;
+}
+
+error_t
+netfs_get_dirents (struct iouser *cred, struct node *dir, int entry,
+                   int nentries, char **data,
+                   mach_msg_type_number_t *datacnt, vm_size_t bufsize,
+                   int *amt)
+{
+    (void) cred; (void) bufsize;
+    *amt = 0; *datacnt = 0;
+    if (dir->nn != &g_root_nn)
+      { pthread_mutex_unlock (&dir->lock); return ENOTDIR; }
+    int total = 2 + NNODES;
+    if (entry >= total || nentries == 0)
+      { pthread_mutex_unlock (&dir->lock); return 0; }
+    char *buf = malloc (4096);
+    if (!buf) { pthread_mutex_unlock (&dir->lock); return ENOMEM; }
+    size_t o = 0;
+    const char *names[NNODES + 2] = { ".", "..", "prompt", "status", "response",
+                                      "trace", "tools", "budget", "help" };
+    for (int i = entry; i < total && o + 64 < 4096; i++)
+      {
+        struct dirent *d = (struct dirent *) (buf + o);
+        d->d_fileno = fnv1a (names[i]);
+        d->d_reclen = sizeof (struct dirent) + strlen (names[i]) + 1;
+        d->d_type = (i < 2) ? DT_DIR : DT_REG;
+        strcpy (d->d_name, names[i]);
+        o += d->d_reclen;
+      }
+    *data = buf;
+    *datacnt = (mach_msg_type_number_t) o;
+    *amt = (i > entry) ? 1 : 0;
+    pthread_mutex_unlock (&dir->lock);
+    return 0;
+}
+
 int agent_parse_args (int argc, char **argv);
 
 int
