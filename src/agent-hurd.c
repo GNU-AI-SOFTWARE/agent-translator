@@ -407,6 +407,11 @@ main (int argc, char **argv)
       }
     g_root = netfs_make_node (&g_root_nn);
     netfs_root_node = g_root;
+    /* Minimal stat for the root — netfs_validate_stat recomputes it */
+    memset (&g_root->nn_stat, 0, sizeof g_root->nn_stat);
+    g_root->nn_stat.st_mode = S_IFDIR | 0555;
+    g_root->nn_stat.st_nlink = 2 + NNODES;
+    g_root->nn_translated = S_IFDIR | 0555;
 
     mach_port_t bootstrap;
     task_get_bootstrap_port (mach_task_self (), &bootstrap);
