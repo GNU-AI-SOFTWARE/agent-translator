@@ -43,6 +43,14 @@ typedef mach_port_t *processor_name_array_t;
 
 #include "agent-core.h"
 
+/* libnetfs's struct node carries an opaque `struct netnode *nn`;
+ * ours only needs the node name and whether the node accepts writes. */
+struct netnode
+{
+    const char *name;
+    int writable;
+};
+
 #ifndef VERSION
 # ifdef PACKAGE_VERSION
 #  define VERSION PACKAGE_VERSION
