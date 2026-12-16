@@ -1,0 +1,195 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org> */
+
+/* agent-core.c — the holistic bridge: /agent prompt → /orchestrate
+ * agent command → poll → /agent/response + /agent/trace.
+ *
+ * The agent node never talks to /llm or /db directly: everything goes
+ * through the orchestrator, which owns the fleet, the storage and the
+ * tool execution.  This keeps the trust boundary in one place.
+ */
+
+#ifndef _GNU_SOURCE
+# define _GNU_SOURCE 1
+#endif
+
+#include "agent-core.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+struct agent_session g_agent;
+const char *g_orchestrate = "/orchestrate";
+const char *g_db = "/db";
+
+/* Tool allowlist forwarded to the orchestrator (subset of
+ * orchestrator agent.c agent_tools[]). */
+static const char *const agent_tools[] = {
+    "node_read", "node_write", "db_select", "db_insert",
+    "web_get", "status", "metrics", "history", "replay", "watch"
+};
+#define NTOOLS ((int) (sizeof agent_tools / sizeof agent_tools[0]))
+
+long
+agent_read_node (const char *path, char *buf, size_t cap)
+{
+    int fd = open (path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t r = read (fd, buf, cap - 1);
+    close (fd);
+    if (r < 0)
+        return -1;
+    buf[r] = '\0';
+    return r;
+}
+
+int
+agent_write_node (const char *path, const char *data, size_t len)
+{
+    int fd = open (path, O_WRONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t w = write (fd, data, len);
+    close (fd);
+    return w == (ssize_t) len ? 0 : -1;
+}
+
+/* Build the orchestrator agent command line for a task. */
+static void
+build_agent_cmd (char *out, size_t cap, const char *prompt)
+{
+    /* Escape double quotes and backslashes in the prompt for JSON */
+    char esc[AGENT_MAX_LINE * 2];
+    size_t o = 0;
+    for (const char *p = prompt; *p != '\0' && o + 2 < sizeof esc; p++)
+      {
+        if (*p == '"' || *p == '\\')
+            esc[o++] = '\\';
+        esc[o++] = *p;
+      }
+    esc[o] = '\0';
+    snprintf (out, cap,
+              "{\"command\":\"agent\",\"prompt\":\"%s\",\"budget\":%lld,"
+              "\"tools\":[\"db_select\",\"db_insert\",\"node_read\",\"status\","
+              "\"metrics\",\"history\",\"web_get\"]}",
+              esc, g_agent.budget);
+}
+
+int
+agent_submit (const char *prompt)
+{
+    memset (&g_agent, 0, sizeof g_agent);
+    g_agent.state = AGENT_RUNNING;
+    g_agent.budget = g_agent.budget > 0 ? g_agent.budget : AGENT_DEFAULT_BUDGET;
+    snprintf (g_agent.prompt, sizeof g_agent.prompt, "%s", prompt);
+
+    char cmd[AGENT_MAX_LINE * 2 + 512];
+    build_agent_cmd (cmd, sizeof cmd, prompt);
+    size_t cl = strlen (cmd);
+    if (cl + 1 >= sizeof cmd)
+        cl = sizeof cmd - 2;
+    cmd[cl++] = '\n';
+
+    /* Write the command to /orchestrate */
+    if (agent_write_node (g_orchestrate, cmd, cl) != 0)
+      {
+        g_agent.state = AGENT_ERROR;
+        snprintf (g_agent.error, sizeof g_agent.error,
+                  "cannot write %s: %s", g_orchestrate, strerror (errno));
+        return -1;
+      }
+
+    /* Poll the orchestrator until the run finishes (state != running) */
+    char prev[AGENT_MAX_LINE] = "";
+    for (int poll = 0; poll < 600; poll++)   /* up to ~5 min */
+      {
+        char resp[AGENT_MAX_LINE];
+        long n = agent_read_node (g_orchestrate, resp, sizeof resp);
+        if (n > 0)
+          {
+            /* Look for the agent answer in the response */
+            if (strstr (resp, "\"answer\"") != NULL
+                || strstr (resp, "\"state\":\"done\"") != NULL
+                || strstr (resp, "\"state\": \"done\"") != NULL)
+              {
+                snprintf (g_agent.response, sizeof g_agent.response,
+                          "%.*s", (int) (n < (long) sizeof g_agent.response - 1
+                                          ? n : (long) sizeof g_agent.response - 1),
+                          resp);
+                /* Save one trace line */
+                if (g_agent.ntrace < AGENT_MAX_TRACE)
+                  snprintf (g_agent.trace[g_agent.ntrace++],
+                            AGENT_MAX_LINE, "%s", resp);
+                g_agent.state = AGENT_DONE;
+                g_agent.turn++;
+                return 0;
+              }
+            if (strstr (resp, "\"error\"") != NULL)
+              {
+                g_agent.state = AGENT_ERROR;
+                snprintf (g_agent.error, sizeof g_agent.error, "%s", resp);
+                return -1;
+              }
+            /* Still running — save as trace if changed */
+            if (strcmp (prev, resp) != 0 && g_agent.ntrace < AGENT_MAX_TRACE)
+              {
+                snprintf (g_agent.trace[g_agent.ntrace++], AGENT_MAX_LINE,
+                          "%s", resp);
+                snprintf (prev, sizeof prev, "%s", resp);
+                /* Extract turn number if present */
+                const char *t = strstr (resp, "\"turn\"");
+                if (t != NULL)
+                    g_agent.turn = atoi (t + 7);
+              }
+          }
+        usleep (500000);   /* 500 ms */
+      }
+
+    /* Timeout — mark as done with whatever we have */
+    g_agent.state = AGENT_DONE;
+    return 0;
+}
+
+void
+agent_status_json (char *out, size_t cap)
+{
+    static const char *states[] = { "idle", "running", "done", "error" };
+    snprintf (out, cap,
+              "{\"state\":\"%s\",\"turn\":%d,\"budget\":%lld,"
+              "\"trace_lines\":%d,\"orchestrate\":\"%s\",\"db\":\"%s\"}",
+              states[g_agent.state], g_agent.turn, g_agent.budget,
+              g_agent.ntrace, g_orchestrate, g_db);
+}
+
+void
+agent_tools_json (char *out, size_t cap)
+{
+    size_t o = 0;
+    o += (size_t) snprintf (out + o, cap - o, "[");
+    for (int i = 0; i < NTOOLS && o < cap - 4; i++)
+        o += (size_t) snprintf (out + o, cap - o, "%s\"%s\"",
+                               i > 0 ? "," : "", agent_tools[i]);
+    snprintf (out + o, cap - o, "]");
+}
+
+size_t
+agent_trace_ndjson (char *out, size_t cap)
+{
+    size_t o = 0;
+    for (int i = 0; i < g_agent.ntrace && o + 2 < cap; i++)
+      {
+        size_t l = strlen (g_agent.trace[i]);
+        if (o + l + 2 >= cap)
+            break;
+        memcpy (out + o, g_agent.trace[i], l);
+        o += l;
+        out[o++] = '\n';
+      }
+    out[o] = '\0';
+    return o;
+}

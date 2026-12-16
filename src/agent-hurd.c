@@ -1,0 +1,297 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org> */
+
+/* agent-hurd.c — the /agent netfs translator on GNU/Hurd.
+ *
+ * Static tree (holistic agent node):
+ *   /agent/            root directory
+ *   /agent/prompt     (rw) write a JSON task → submit to /orchestrate
+ *   /agent/status     (r)  session state JSON
+ *   /agent/response   (r)  final answer of the last session
+ *   /agent/trace      (r)  NDJSON trace, one line per turn
+ *   /agent/tools      (r)  tool allowlist JSON
+ *   /agent/budget     (rw) compute budget in bytes
+ *   /agent/help       (r)  usage text
+ *
+ * Modeled on inference-translator/src/netfs-hooks.c (libnetfs API).
+ */
+
+#ifdef HAVE_CONFIG_H
+#include <config.h>
+#endif
+
+#if ON_HURD == 1
+
+#include <mach/port.h>
+typedef mach_port_t *processor_name_array_t;
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <hurd.h>
+#include <hurd/netfs.h>
+#include <error.h>
+
+#include "agent-core.h"
+
+#ifndef VERSION
+# ifdef PACKAGE_VERSION
+#  define VERSION PACKAGE_VERSION
+# else
+#  define VERSION "0.1.0"
+# endif
+#endif
+
+/* --- libnetfs required variables ------------------------------------ */
+char *netfs_server_name = "agent-translator";
+char *netfs_server_version = VERSION;
+int netfs_maxsymlinks = 0;
+
+/* --- static tree ---------------------------------------------------- */
+
+#define NNODES 7
+static const char *node_names[NNODES] = {
+    "prompt", "status", "response", "trace", "tools", "budget", "help"
+};
+static struct netnode g_root_nn = { "/", 0 };
+static struct node *g_root;
+static struct netnode g_child_nn[NNODES];
+static struct node *g_children[NNODES];
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_worker_running;
+static pthread_t g_worker;
+
+static uint64_t
+fnv1a (const char *s)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *) s; *p; p++)
+      { h ^= *p; h *= 1099511628211ULL; }
+    return h;
+}
+
+/* Render one node's content into BUF. */
+static size_t
+node_content (const char *name, char *buf, size_t cap)
+{
+    if (strcmp (name, "status") == 0)
+      { agent_status_json (buf, cap); return strlen (buf); }
+    if (strcmp (name, "response") == 0)
+      { snprintf (buf, cap, "%s", g_agent.response); return strlen (buf); }
+    if (strcmp (name, "trace") == 0)
+      return agent_trace_ndjson (buf, cap);
+    if (strcmp (name, "tools") == 0)
+      { agent_tools_json (buf, cap); return strlen (buf); }
+    if (strcmp (name, "budget") == 0)
+      { snprintf (buf, cap, "%lld\n", g_agent.budget); return strlen (buf); }
+    if (strcmp (name, "help") == 0)
+      {
+        snprintf (buf, cap,
+            "agent-translator %s — /agent holistic node\n"
+            "  echo '{\"task\":\"...\"}' > /agent/prompt\n"
+            "  cat /agent/status /agent/response /agent/trace\n"
+            "  cat /agent/tools   # allowlist\n"
+            "  echo 2097152 > /agent/budget\n", VERSION);
+        return strlen (buf);
+      }
+    snprintf (buf, cap, "%s", g_agent.prompt);
+    return strlen (buf);
+}
+
+/* --- libnetfs callbacks -------------------------------------------- */
+
+error_t
+netfs_attempt_lookup (struct iouser *user, struct node *dir,
+                      const char *name, struct node **np)
+{
+    (void) user;
+    *np = NULL;
+    if (strcmp (name, ".") == 0)
+      { netfs_nref (dir); *np = dir; return 0; }
+    if (strcmp (name, "..") == 0)
+      {
+        struct node *root = g_root;
+        netfs_nref (root);
+        pthread_mutex_unlock (&dir->lock);
+        pthread_mutex_lock (&root->lock);
+        *np = root;
+        return 0;
+      }
+    for (int i = 0; i < NNODES; i++)
+        if (strcmp (name, node_names[i]) == 0)
+          {
+            netfs_nref (g_children[i]);
+            pthread_mutex_unlock (&dir->lock);
+            pthread_mutex_lock (&g_children[i]->lock);
+            *np = g_children[i];
+            return 0;
+          }
+    return ENOENT;
+}
+
+error_t
+netfs_attempt_getattr (struct iouser *cred, struct node *np,
+                       struct stat *st)
+{
+    (void) cred;
+    memset (st, 0, sizeof *st);
+    struct netnode *nn = np->nn;
+    if (nn == &g_root_nn)
+      {
+        st->st_mode = S_IFDIR | 0555;
+        st->st_nlink = 2 + NNODES;
+      }
+    else
+      {
+        st->st_mode = S_IFREG | (nn->writable ? 0666 : 0444);
+        st->st_nlink = 1;
+      }
+    st->st_ino = fnv1a (nn->name);
+    return 0;
+}
+
+error_t
+netfs_attempt_read (struct iouser *cred, struct node *np, loff_t offset,
+                    size_t *len, void *data)
+{
+    (void) cred;
+    struct netnode *nn = np->nn;
+    if (nn == &g_root_nn)
+        return EISDIR;
+
+    char *tmp = malloc (AGENT_MAX_LINE);
+    if (tmp == NULL)
+        return ENOMEM;
+    size_t total = node_content (nn->name, tmp, AGENT_MAX_LINE);
+    if (offset < 0)
+        offset = 0;
+    if ((uint64_t) offset >= (uint64_t) total)
+      { free (tmp); *len = 0; return 0; }
+    size_t want = *len;
+    if ((uint64_t) offset + want > (uint64_t) total)
+        want = (size_t) (total - offset);
+    memcpy (data, tmp + offset, want);
+    free (tmp);
+    *len = want;
+    return 0;
+}
+
+error_t
+netfs_attempt_write (struct iouser *cred, struct node *np, loff_t offset,
+                     size_t *len, const void *data)
+{
+    (void) cred;
+    (void) offset;
+    struct netnode *nn = np->nn;
+    if (nn == &g_root_nn)
+        return EISDIR;
+    if (!nn->writable)
+        return EROFS;
+
+    char line[AGENT_MAX_LINE];
+    size_t l = *len < sizeof line - 1 ? *len : sizeof line - 1;
+    memcpy (line, data, l);
+    line[l] = '\0';
+    while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+        line[--l] = '\0';
+
+    if (strcmp (nn->name, "prompt") == 0)
+      {
+        pthread_mutex_lock (&g_lock);
+        if (!g_worker_running)
+          {
+            g_worker_running = 1;
+            pthread_create (&g_worker, NULL,
+                (void *(*)(void *)) agent_submit, strdup (line));
+            pthread_detach (g_worker);
+          }
+        pthread_mutex_unlock (&g_lock);
+        return 0;
+      }
+    if (strcmp (nn->name, "budget") == 0)
+      {
+        g_agent.budget = atoll (line);
+        return 0;
+      }
+    return EROFS;
+}
+
+error_t
+netfs_attempt_set_size (struct iouser *cred, struct node *np, loff_t size)
+{
+    (void) cred; (void) np; (void) size;
+    return 0;
+}
+
+/* dirents for the root directory listing */
+error_t
+netfs_attempt_readdir (struct iouser *cred, struct node *dir,
+                       loff_t offs, size_t size, void *data,
+                       size_t *datacnt)
+{
+    (void) cred;
+    if (dir->nn != &g_root_nn)
+        return ENOTDIR;
+    char *buf = data;
+    size_t o = 0;
+    /* skip "." and ".." entries handled by libnetfs defaults; just list children */
+    for (int i = 0; i < NNODES && o + 64 < size; i++)
+      {
+        struct dirent *d = (struct dirent *) (buf + o);
+        d->d_fileno = fnv1a (node_names[i]);
+        d->d_reclen = sizeof (struct dirent) + strlen (node_names[i]) + 1;
+        d->d_type = DT_REG;
+        strcpy (d->d_name, node_names[i]);
+        o += d->d_reclen;
+      }
+    *datacnt = o;
+    (void) offs;
+    return 0;
+}
+
+/* --- startup --------------------------------------------------------- */
+
+int agent_parse_args (int argc, char **argv);
+
+int
+main (int argc, char **argv)
+{
+    agent_parse_args (argc, argv);
+    g_agent.budget = AGENT_DEFAULT_BUDGET;
+    g_agent.state = AGENT_IDLE;
+
+    for (int i = 0; i < NNODES; i++)
+      {
+        g_child_nn[i].name = node_names[i];
+        g_child_nn[i].writable =
+            (strcmp (node_names[i], "prompt") == 0
+             || strcmp (node_names[i], "budget") == 0);
+        g_children[i] = netfs_make_node (&g_child_nn[i]);
+      }
+    g_root = netfs_make_node (&g_root_nn);
+    netfs_root_node = g_root;
+
+    mach_port_t bootstrap;
+    task_get_bootstrap_port (mach_task_self (), &bootstrap);
+    if (bootstrap == MACH_PORT_NULL)
+        error (1, 0, "Must be started as a translator (settrans -a /agent ...)");
+
+    netfs_init ();
+    error_t err = netfs_startup (bootstrap, 0);
+    if (err)
+        error (3, err, "netfs_startup failed");
+    netfs_server_loop ();
+    return 0;
+}
+
+#endif /* ON_HURD */
