@@ -34,6 +34,8 @@ typedef mach_port_t *processor_name_array_t;
 #include <error.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +53,31 @@ typedef mach_port_t *processor_name_array_t;
 
 /* trivfs control structure from trivfs_startup */
 struct trivfs_control *fsys;
+
+/* Globals expected by libtrivfs (declared extern in hurd/trivfs.h). */
+int trivfs_fstype = 0;
+int trivfs_fsid = 0;
+int trivfs_support_read = 1;
+int trivfs_support_write = 0;
+int trivfs_support_exec = 0;
+int trivfs_support_mmap = 0;
+int trivfs_allow_open = 0;
+
+void
+trivfs_modify_stat (struct trivfs_protid *cred, io_statbuf_t *st)
+{
+    (void) cred;
+    /* Present the node as a read-only regular file. */
+    st->st_mode = S_IFREG | 0444;
+    st->st_size = 0;
+}
+
+error_t
+trivfs_goaway (struct trivfs_control *cntl, int flags)
+{
+    (void) cntl; (void) flags;
+    return 0;
+}
 
 /* per-open state: line assembly buffer + read cursor */
 struct peropen {
@@ -200,17 +227,26 @@ trivfs_S_io_write (struct trivfs_protid *cred, mach_port_t reply,
 
 kern_return_t
 trivfs_S_io_seek (struct trivfs_protid *cred, mach_port_t reply,
-                 mach_msg_type_name_t replytype, loff_t offs,
+                 mach_msg_type_name_t replytype, loff_t offs, int whence,
                  loff_t *newoffs)
 {
     (void) reply; (void) replytype;
     if (cred == NULL)
         return EOPNOTSUPP;
     struct peropen *pod = cred->po->hook;
-    if (offs < 0)
+    loff_t base;
+    switch (whence)
+      {
+      case SEEK_SET: base = 0; break;
+      case SEEK_CUR: base = pod->file_pointer; break;
+      case SEEK_END: base = (loff_t) pod->snapshot_len; break;
+      default: return EINVAL;
+      }
+    loff_t np = base + offs;
+    if (np < 0)
         return EINVAL;
-    pod->file_pointer = offs;
-    *newoffs = offs;
+    pod->file_pointer = np;
+    *newoffs = np;
     return 0;
 }
 
@@ -280,7 +316,7 @@ trivfs_S_io_getopenfrd (struct trivfs_protid *cred, mach_port_t reply,
 
 kern_return_t
 trivfs_S_io_stat (struct trivfs_protid *cred, mach_port_t reply,
-                 mach_msg_type_name_t replytype, fsys_statfsbuf_t *st)
+                 mach_msg_type_name_t replytype, io_statbuf_t *st)
 {
     (void) cred; (void) reply; (void) replytype;
     memset (st, 0, sizeof *st);
