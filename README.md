@@ -34,3 +34,15 @@ user → /agent/prompt → /orchestrate (agent loop) → /llm1..N + /db + /web
 
 The `/agent` node never touches `/llm` or `/db` directly — the orchestrator
 owns the fleet, storage, and tool execution. Single trust boundary.
+
+## Repository layout
+
+```
+├── src/        translator / module source (C)
+├── tests/      test suite + security tests (run: make check)
+├── docs/       guides and specs
+├── scripts/    helper scripts (install, deploy, ingest, VM)
+├── models/     trained model snapshots (where present)
+├── autogen.sh / configure.ac / Makefile.am   autotools build
+└── README.md SPEC.md PLAN.md CHANGELOG.md    project docs
+```

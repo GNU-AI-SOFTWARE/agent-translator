@@ -37,6 +37,8 @@ static const char *const agent_tools[] = {
 long
 agent_read_node (const char *path, char *buf, size_t cap)
 {
+    if (cap == 0)
+      return -1;
     int fd = open (path, O_RDONLY);
     if (fd < 0)
         return -1;
@@ -63,14 +65,23 @@ agent_write_node (const char *path, const char *data, size_t len)
 static void
 build_agent_cmd (char *out, size_t cap, const char *prompt)
 {
-    /* Escape double quotes and backslashes in the prompt for JSON */
+    /* Escape double quotes, backslashes and control characters in the
+     * prompt for JSON, so the command always stays ONE JSON line
+     * (a raw newline/tab would break the orchestrator contract). */
     char esc[AGENT_MAX_LINE * 2];
     size_t o = 0;
-    for (const char *p = prompt; *p != '\0' && o + 2 < sizeof esc; p++)
+    for (const char *p = prompt; *p != '\0' && o + 7 < sizeof esc; p++)
       {
-        if (*p == '"' || *p == '\\')
+        unsigned char c = (unsigned char) *p;
+        if (c == '"' || c == '\\')
+          {
             esc[o++] = '\\';
-        esc[o++] = *p;
+            esc[o++] = (char) c;
+          }
+        else if (c < 0x20)
+            o += (size_t) snprintf (esc + o, sizeof esc - o, "\\u%04x", c);
+        else
+            esc[o++] = (char) c;
       }
     esc[o] = '\0';
     snprintf (out, cap,
@@ -169,11 +180,25 @@ agent_status_json (char *out, size_t cap)
 void
 agent_tools_json (char *out, size_t cap)
 {
+    if (cap == 0)
+        return;
     size_t o = 0;
-    o += (size_t) snprintf (out + o, cap - o, "[");
-    for (int i = 0; i < NTOOLS && o < cap - 4; i++)
-        o += (size_t) snprintf (out + o, cap - o, "%s\"%s\"",
-                               i > 0 ? "," : "", agent_tools[i]);
+    int w = snprintf (out, cap, "[");
+    if (w < 0)
+      { out[0] = '\0'; return; }
+    /* clamp : snprintf renvoie la longueur qu'il aurait fallu écrire,
+     * ne jamais dépasser cap (sinon cap - o déborde en size_t). */
+    o = (size_t) w < cap ? (size_t) w : cap - 1;
+    for (int i = 0; i < NTOOLS && o + 4 < cap; i++)
+      {
+        w = snprintf (out + o, cap - o, "%s\"%s\"",
+                      i > 0 ? "," : "", agent_tools[i]);
+        if (w < 0)
+            break;
+        o += (size_t) w;
+        if (o >= cap)
+          { o = cap - 1; break; }
+      }
     snprintf (out + o, cap - o, "]");
 }
 

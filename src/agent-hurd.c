@@ -96,15 +96,32 @@ render (char *buf, size_t cap)
 {
     char st[1024];
     agent_status_json (st, sizeof st);
-    size_t n = (size_t) snprintf (buf, cap,
+    if (cap == 0)
+        return 0;
+    size_t n = 0;
+    int w;
+    /* clamp après chaque snprintf : sa valeur de retour est la
+     * longueur voulue, pas écrite — ne jamais dépasser cap. */
+    w = snprintf (buf, cap,
         "=== /agent status ===\n%s\n"
         "=== response ===\n%s\n"
         "=== tools ===\n", st, g_agent.response);
+    if (w < 0)
+        return 0;
+    n = (size_t) w < cap ? (size_t) w : cap - 1;
     char tools[2048];
     agent_tools_json (tools, sizeof tools);
-    n += (size_t) snprintf (buf + n, cap - n, "%s\n", tools);
-    n += (size_t) snprintf (buf + n, cap - n,
+    w = snprintf (buf + n, cap - n, "%s\n", tools);
+    if (w > 0)
+        n += (size_t) w < cap - n ? (size_t) w : cap - 1 - n;
+    if (n >= cap)
+        n = cap - 1;
+    w = snprintf (buf + n, cap - n,
         "=== trace (%d lines) ===\n", g_agent.ntrace);
+    if (w > 0)
+        n += (size_t) w < cap - n ? (size_t) w : cap - 1 - n;
+    if (n >= cap)
+        n = cap - 1;
     char tr[AGENT_MAX_LINE];
     size_t tl = agent_trace_ndjson (tr, sizeof tr);
     if (tl > 0 && n + tl < cap)
