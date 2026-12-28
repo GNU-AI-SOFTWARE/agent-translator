@@ -16,3 +16,4 @@ tests/Makefile
 tests/Makefile.in
 src/agent-translator
 src/agent-translator-repl
+*~
