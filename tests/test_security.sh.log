@@ -1,0 +1,17 @@
+ok   - métacaractères shell
+ok   - chaîne de format
+ok   - guillemets, backslash, JSON embarqué
+ok   - tabulations et caractères de contrôle
+ok   - séquence NUL (tronquée proprement)
+ok   - UTF-8 invalide
+ok   - injection SQL
+ok   - traversal de chemin
+ok   - JSON malformé / guillemet non fermé
+ok   - budget négatif
+ok   - ligne de 50000 caractères
+ok   - ligne de 60000 caractères (proche limite nœud)
+ok   - ligne vide ignorée (rc 0, nœud intact)
+ok   - le prompt échappé fait l'aller-retour exact
+
+Tous les tests de sécurité passent.
+PASS test_security.sh (exit status: 0)

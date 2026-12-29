@@ -17,14 +17,42 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 struct agent_session g_agent;
 const char *g_orchestrate = "/orchestrate";
 const char *g_db = "/db";
+
+/* Borne d'attente d'ouverture/lecture/écriture d'un nœud : un FIFO
+ * sans lecteur/écrivain ne doit jamais bloquer indéfiniment. */
+#define AGENT_NODE_TIMEOUT_MS 10000
+
+/* Attend que FD soit prêt pour EVENTS, avec timeout borné.
+ * Retourne 0 si prêt, -1 sinon (errno = ETIMEDOUT au timeout). */
+static int
+attend (int fd, short events)
+{
+    struct pollfd p;
+    int r;
+    p.fd = fd;
+    p.events = events;
+    p.revents = 0;
+    do
+        r = poll (&p, 1, AGENT_NODE_TIMEOUT_MS);
+    while (r < 0 && errno == EINTR);
+    if (r <= 0)
+      {
+        if (r == 0)
+            errno = ETIMEDOUT;
+        return -1;
+      }
+    return 0;
+}
 
 /* Tool allowlist forwarded to the orchestrator (subset of
  * orchestrator agent.c agent_tools[]). */
@@ -39,10 +67,34 @@ agent_read_node (const char *path, char *buf, size_t cap)
 {
     if (cap == 0)
       return -1;
-    int fd = open (path, O_RDONLY);
+    /* O_NONBLOCK : ouvrir un FIFO en lecture sans écrivain ne bloque
+     * pas ; l'attente est bornée par poll() ci-dessous. */
+    int fd = open (path, O_RDONLY | O_NONBLOCK);
     if (fd < 0)
         return -1;
-    ssize_t r = read (fd, buf, cap - 1);
+    if (attend (fd, POLLIN) < 0)
+      {
+        int e = errno;
+        close (fd);
+        errno = e;
+        return -1;
+      }
+    ssize_t r = -1;
+    for (;;)
+      {
+        r = read (fd, buf, cap - 1);
+        if (r >= 0)
+            break;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            break;
+        if (attend (fd, POLLIN) < 0)   /* EAGAIN : réattendre, borné */
+          {
+            int e = errno;
+            close (fd);
+            errno = e;
+            return -1;
+          }
+      }
     close (fd);
     if (r < 0)
         return -1;
@@ -53,12 +105,46 @@ agent_read_node (const char *path, char *buf, size_t cap)
 int
 agent_write_node (const char *path, const char *data, size_t len)
 {
-    int fd = open (path, O_WRONLY);
+    /* O_NONBLOCK : un FIFO sans lecteur rend l'open non bloquant
+     * (ENXIO) au lieu d'attendre indéfiniment. */
+    int fd = open (path, O_WRONLY | O_NONBLOCK);
     if (fd < 0)
         return -1;
-    ssize_t w = write (fd, data, len);
+    if (attend (fd, POLLOUT) < 0)
+      {
+        int e = errno;
+        close (fd);
+        errno = e;
+        return -1;
+      }
+    size_t fait = 0;
+    while (fait < len)
+      {
+        ssize_t w = write (fd, data + fait, len - fait);
+        if (w < 0)
+          {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+              {
+                if (attend (fd, POLLOUT) < 0)
+                  {
+                    int e = errno;
+                    close (fd);
+                    errno = e;
+                    return -1;
+                  }
+                continue;
+              }
+            int e = errno;
+            close (fd);
+            errno = e;
+            return -1;
+          }
+        fait += (size_t) w;
+      }
     close (fd);
-    return w == (ssize_t) len ? 0 : -1;
+    return 0;
 }
 
 /* Build the orchestrator agent command line for a task. */
@@ -115,10 +201,19 @@ agent_submit (const char *prompt)
         return -1;
       }
 
-    /* Poll the orchestrator until the run finishes (state != running) */
+    /* Poll the orchestrator until the run finishes (state != running).
+     * Borne temporelle réelle (~5 min) : chaque lecture peut
+     * attendre jusqu'à AGENT_NODE_TIMEOUT_MS, donc le compteur
+     * d'itérations seul ne bornerait plus la durée totale. */
     char prev[AGENT_MAX_LINE] = "";
+    struct timespec t0;
+    clock_gettime (CLOCK_MONOTONIC, &t0);
     for (int poll = 0; poll < 600; poll++)   /* up to ~5 min */
       {
+        struct timespec now;
+        clock_gettime (CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - t0.tv_sec >= 300)
+            break;
         char resp[AGENT_MAX_LINE];
         long n = agent_read_node (g_orchestrate, resp, sizeof resp);
         if (n > 0)
