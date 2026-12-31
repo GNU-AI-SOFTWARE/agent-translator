@@ -196,10 +196,10 @@ build_agent_cmd (char *out, size_t cap, const char *prompt)
             e[0] = (char) c;
             e[1] = '\0';
           }
-        size_t avant = o;
+        size_t elen = strlen (e);
+        if (o + elen >= sizeof esc - 1)
+            break;               /* would truncate the escape: stop */
         o = agent_append (esc, sizeof esc, o, e);
-        if (o == avant)         /* buffer full: stop cleanly */
-            break;
       }
     /* The orchestrator agent contract uses the "goal" key (same frozen
      * contract as the agent-translator CLI, SPEC §5) — not "prompt". */
@@ -287,7 +287,13 @@ agent_submit (const char *prompt)
                 /* Extract turn number if present */
                 const char *t = strstr (resp, "\"turn\"");
                 if (t != NULL)
-                    g_agent.turn = atoi (t + 7);
+                  {
+                    /* bounded parse: atoi(t+7) assumed `":N` and could
+                       read past the match on a truncated response */
+                    int turn;
+                    if (sscanf (t + 6, ": %d", &turn) == 1)
+                        g_agent.turn = turn;
+                  }
               }
           }
         usleep (500000);   /* 500 ms */
