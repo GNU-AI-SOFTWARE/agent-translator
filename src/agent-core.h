@@ -73,4 +73,8 @@ void agent_tools_json (char *out, size_t cap);
 /* Trace as NDJSON (one JSON per line). */
 size_t agent_trace_ndjson (char *out, size_t cap);
 
+/* Bounded-append helper: appends SRC to DST at offset O without ever
+ * exceeding CAP-1 (NUL always written); returns the new offset. */
+size_t agent_append (char *dst, size_t cap, size_t o, const char *src);
+
 #endif /* AGENT_CORE_H */

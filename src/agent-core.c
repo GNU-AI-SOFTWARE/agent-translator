@@ -147,6 +147,28 @@ agent_write_node (const char *path, const char *data, size_t len)
     return 0;
 }
 
+/* Append SRC to DST at offset O without ever exceeding CAP-1 (NUL
+ * always written); returns the new offset.  Shared bounded-append
+ * helper for every manual buffer assembly in this file. */
+size_t
+agent_append (char *dst, size_t cap, size_t o, const char *src)
+{
+    if (cap == 0)
+        return 0;
+    if (o >= cap - 1)
+      {
+        dst[cap - 1] = '\0';
+        return cap - 1;
+      }
+    size_t l = strlen (src);
+    if (l > cap - 1 - o)
+        l = cap - 1 - o;
+    memcpy (dst + o, src, l);
+    o += l;
+    dst[o] = '\0';
+    return o;
+}
+
 /* Build the orchestrator agent command line for a task. */
 static void
 build_agent_cmd (char *out, size_t cap, const char *prompt)
@@ -156,22 +178,33 @@ build_agent_cmd (char *out, size_t cap, const char *prompt)
      * (a raw newline/tab would break the orchestrator contract). */
     char esc[AGENT_MAX_LINE * 2];
     size_t o = 0;
-    for (const char *p = prompt; *p != '\0' && o + 7 < sizeof esc; p++)
+    esc[0] = '\0';
+    for (const char *p = prompt; *p != '\0'; p++)
       {
         unsigned char c = (unsigned char) *p;
+        char e[8];
         if (c == '"' || c == '\\')
           {
-            esc[o++] = '\\';
-            esc[o++] = (char) c;
+            e[0] = '\\';
+            e[1] = (char) c;
+            e[2] = '\0';
           }
         else if (c < 0x20)
-            o += (size_t) snprintf (esc + o, sizeof esc - o, "\\u%04x", c);
+            snprintf (e, sizeof e, "\\u%04x", c);
         else
-            esc[o++] = (char) c;
+          {
+            e[0] = (char) c;
+            e[1] = '\0';
+          }
+        size_t avant = o;
+        o = agent_append (esc, sizeof esc, o, e);
+        if (o == avant)         /* buffer full: stop cleanly */
+            break;
       }
-    esc[o] = '\0';
+    /* The orchestrator agent contract uses the "goal" key (same frozen
+     * contract as the agent-translator CLI, SPEC §5) — not "prompt". */
     snprintf (out, cap,
-              "{\"command\":\"agent\",\"prompt\":\"%s\",\"budget\":%lld,"
+              "{\"command\":\"agent\",\"goal\":\"%s\",\"budget\":%lld,"
               "\"tools\":[\"db_select\",\"db_insert\",\"node_read\",\"status\","
               "\"metrics\",\"history\",\"web_get\"]}",
               esc, g_agent.budget);
@@ -180,9 +213,13 @@ build_agent_cmd (char *out, size_t cap, const char *prompt)
 int
 agent_submit (const char *prompt)
 {
+    /* Preserve the budget possibly set via {"budget":N}: the memset
+     * below wipes g_agent, so read it first (otherwise it would
+     * always fall back to AGENT_DEFAULT_BUDGET). */
+    long long budget = g_agent.budget;
     memset (&g_agent, 0, sizeof g_agent);
     g_agent.state = AGENT_RUNNING;
-    g_agent.budget = g_agent.budget > 0 ? g_agent.budget : AGENT_DEFAULT_BUDGET;
+    g_agent.budget = budget > 0 ? budget : AGENT_DEFAULT_BUDGET;
     snprintf (g_agent.prompt, sizeof g_agent.prompt, "%s", prompt);
 
     char cmd[AGENT_MAX_LINE * 2 + 512];
@@ -301,15 +338,13 @@ size_t
 agent_trace_ndjson (char *out, size_t cap)
 {
     size_t o = 0;
-    for (int i = 0; i < g_agent.ntrace && o + 2 < cap; i++)
+    for (int i = 0; i < g_agent.ntrace; i++)
       {
-        size_t l = strlen (g_agent.trace[i]);
-        if (o + l + 2 >= cap)
-            break;
-        memcpy (out + o, g_agent.trace[i], l);
-        o += l;
-        out[o++] = '\n';
+        size_t avant = o;
+        o = agent_append (out, cap, o, g_agent.trace[i]);
+        if (o == avant)
+            break;              /* plus de place */
+        o = agent_append (out, cap, o, "\n");
       }
-    out[o] = '\0';
     return o;
 }

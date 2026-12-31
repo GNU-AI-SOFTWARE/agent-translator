@@ -43,6 +43,10 @@ typedef mach_port_t *processor_name_array_t;
 
 #include "agent-core.h"
 
+/* Shared argument parsing (agent-translator.c, linked into this
+ * binary — same flags as the REPL, plus -h/--help). */
+int agent_parse_args (int argc, char **argv);
+
 #ifndef VERSION
 # ifdef PACKAGE_VERSION
 #  define VERSION PACKAGE_VERSION
@@ -419,21 +423,11 @@ trivfs_S_io_dealloc (struct trivfs_peropen *po)
 int
 main (int argc, char **argv)
 {
-    (void) argc; (void) argv;
     g_agent.budget = AGENT_DEFAULT_BUDGET;
     g_agent.state = AGENT_IDLE;
 
-    /* Parse args */
-    for (int i = 1; i < argc; i++)
-      {
-        if (strcmp (argv[i], "--orchestrate") == 0 && i + 1 < argc)
-            g_orchestrate = argv[++i];
-        else if (strcmp (argv[i], "--db") == 0 && i + 1 < argc)
-            g_db = argv[++i];
-        else if (strcmp (argv[i], "-V") == 0
-                 || strcmp (argv[i], "--version") == 0)
-          { printf ("agent-translator %s\n", VERSION); return 0; }
-      }
+    /* Parse args (shared with the REPL: agent-translator.c) */
+    agent_parse_args (argc, argv);
 
     mach_port_t bootstrap;
     task_get_bootstrap_port (mach_task_self (), &bootstrap);

@@ -35,6 +35,19 @@ user → /agent/prompt → /orchestrate (agent loop) → /llm1..N + /db + /web
 The `/agent` node never touches `/llm` or `/db` directly — the orchestrator
 owns the fleet, storage, and tool execution. Single trust boundary.
 
+## Protocol
+
+The command line written to `/orchestrate` uses the **`goal`** key — the
+same frozen contract as the `agent-translator` CLI (SPEC §5):
+
+```
+→ {"command":"agent","goal":"...","budget":N,"tools":["db_select",...]}
+```
+
+(`goal`, not `prompt`: the orchestrator's agent command expects `goal`.)
+The `{"budget":N}` line written to `/agent` sets the budget for the next
+submissions; it is preserved across `agent_submit()` calls.
+
 ## Repository layout
 
 ```

@@ -54,7 +54,7 @@ line = raw.split(b"\n")[0]
 assert not any(b < 0x20 for b in line), "octet de controle brut"
 d = json.loads(line.decode("utf-8", "replace"))
 assert d.get("command") == "agent", "command != agent"
-assert isinstance(d.get("prompt"), str)
+assert isinstance(d.get("goal"), str)   # contrat orchestrateur : clé "goal"
 ' "$NODE" 2>/dev/null; then
     ko "$_label : ligne écrite sur le nœud n'est pas un JSON valide"
     return
@@ -95,7 +95,7 @@ _apres=$(md5sum "$NODE" | cut -d' ' -f1)
   && ok "ligne vide ignorée (rc 0, nœud intact)" \
   || ko "ligne vide : rc=$_rc, nœud modifié"
 
-# le prompt doit faire l'aller-retour : la ligne lue sur le nœud
+# le goal doit faire l'aller-retour : la ligne lue sur le nœud
 # redécodée en JSON redonne exactement la ligne soumise
 stub
 printf '%s\n' 'aller "retour" \ fin' | timeout 10 "$BIN" --orchestrate "$NODE" >/dev/null 2>&1
@@ -103,9 +103,9 @@ python3 -c '
 import json, sys
 line = open(sys.argv[1], "rb").read().split(b"\n")[0]
 d = json.loads(line.decode("utf-8"))
-assert d["prompt"] == "aller \"retour\" \\ fin", repr(d["prompt"])
-' "$NODE" 2>/dev/null && ok "le prompt échappé fait l'aller-retour exact" \
-                        || ko "aller-retour du prompt incorrect"
+assert d["goal"] == "aller \"retour\" \\ fin", repr(d["goal"])
+' "$NODE" 2>/dev/null && ok "le goal échappé fait l'aller-retour exact" \
+                        || ko "aller-retour du goal incorrect"
 
 echo
 if [ "$echecs" -eq 0 ]; then
